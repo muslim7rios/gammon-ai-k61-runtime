@@ -1,0 +1,230 @@
+name: GAMMON AI v0.11.0 - Phase K6.1 16 KB Android Runtime Verification
+
+on:
+  workflow_dispatch:
+    inputs:
+      api_level:
+        description: "Qualifying Android API level (35 or 36)"
+        required: true
+        default: "35"
+        type: choice
+        options:
+          - "35"
+          - "36"
+      system_image_tag:
+        description: "16 KB ARM64 Android system image tag"
+        required: true
+        default: "google_apis_ps16k"
+        type: choice
+        options:
+          - "google_apis_ps16k"
+          - "google_apis_playstore_ps16k"
+
+permissions:
+  contents: read
+
+jobs:
+  k61-16kb-android-runtime:
+    name: Phase K6.1 Isolated Loader 16 KB Runtime (Apple Silicon ARM64)
+    runs-on: macos-15
+    timeout-minutes: 45
+
+    env:
+      API_LEVEL: ${{ github.event.inputs.api_level || '35' }}
+      IMAGE_TAG: ${{ github.event.inputs.system_image_tag || 'google_apis_ps16k' }}
+      AVD_NAME: k61_16kb_arm64
+      BUNDLE_DIR: k61_runtime_bundle
+      EVIDENCE_DIR: k61_ci_evidence
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Prepare GNU bash 5+ and coreutils (unmodified Addendum 03 compatibility)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$EVIDENCE_DIR/00_host_env" "$EVIDENCE_DIR/01_emulator_boot" "$EVIDENCE_DIR/02_target_qualification" "$EVIDENCE_DIR/03_k61_runtime_run"
+          if [ ! -x /opt/homebrew/bin/bash ] || [ ! -x /opt/homebrew/opt/coreutils/libexec/gnubin/sha256sum ]; then
+            brew install bash coreutils
+          fi
+          echo "/opt/homebrew/opt/coreutils/libexec/gnubin" >> "$GITHUB_PATH"
+          echo "/opt/homebrew/bin" >> "$GITHUB_PATH"
+          echo "${ANDROID_HOME}/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
+          echo "${ANDROID_HOME}/platform-tools" >> "$GITHUB_PATH"
+          echo "${ANDROID_HOME}/emulator" >> "$GITHUB_PATH"
+          {
+            echo "TIMESTAMP_UTC=$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+            uname -a
+            sw_vers
+            /opt/homebrew/bin/bash --version | head -n 2
+            /opt/homebrew/opt/coreutils/libexec/gnubin/sha256sum --version | head -n 1
+            /opt/homebrew/opt/coreutils/libexec/gnubin/timeout --version | head -n 1
+          } | tee "$EVIDENCE_DIR/00_host_env/host_runner_info.log"
+
+      - name: Verify immutable Addendum 03 bundle manifest and 6/6 host inputs
+        shell: /opt/homebrew/bin/bash {0}
+        run: |
+          set -euo pipefail
+          {
+            echo "TIMESTAMP_UTC=$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+            (cd "$BUNDLE_DIR" && sha256sum -c K61_BUNDLE_SHA256_Manifest.txt)
+          } | tee "$EVIDENCE_DIR/00_host_env/bundle_manifest_verify.log"
+          chmod +x "$BUNDLE_DIR/device_runner/run_k61_on_16kb_android.sh" \
+                   "$BUNDLE_DIR/build_out/k61_dlopen_probe" \
+                   "$BUNDLE_DIR/build_out/k61_loader_harness"
+          K61_OUT_DIR="$EVIDENCE_DIR/00_host_env/verify_only_out" \
+            /opt/homebrew/bin/bash "$BUNDLE_DIR/device_runner/run_k61_on_16kb_android.sh" \
+            --verify-host-inputs \
+            "$BUNDLE_DIR" \
+            "$BUNDLE_DIR/k60_libs" \
+            "$BUNDLE_DIR/models/sl_s13_cubeful.dcfn" \
+            "$BUNDLE_DIR/runtime_deps/libc++_shared.so" \
+            | tee "$EVIDENCE_DIR/00_host_env/host_6of6_verify.log"
+
+      - name: Install Android 16 KB ARM64 system image and boot emulator
+        shell: /opt/homebrew/bin/bash {0}
+        run: |
+          set -uo pipefail
+          SYS_IMG="system-images;android-${API_LEVEL};${IMAGE_TAG};arm64-v8a"
+          echo "SYS_IMG=${SYS_IMG}" | tee "$EVIDENCE_DIR/01_emulator_boot/install_and_create.log"
+          yes | sdkmanager --licenses >> "$EVIDENCE_DIR/01_emulator_boot/install_and_create.log" 2>&1 || true
+          sdkmanager --install "platform-tools" "emulator" "$SYS_IMG" >> "$EVIDENCE_DIR/01_emulator_boot/install_and_create.log" 2>&1
+          SDK_RC=$?
+          echo "SDKMANAGER_EXIT_CODE=$SDK_RC" | tee -a "$EVIDENCE_DIR/01_emulator_boot/install_and_create.log"
+          if [ "$SDK_RC" -ne 0 ]; then exit "$SDK_RC"; fi
+
+          echo "no" | avdmanager create avd --force --name "$AVD_NAME" --package "$SYS_IMG" --device "pixel_6" \
+            >> "$EVIDENCE_DIR/01_emulator_boot/install_and_create.log" 2>&1
+          AVD_RC=$?
+          echo "AVDMANAGER_EXIT_CODE=$AVD_RC" | tee -a "$EVIDENCE_DIR/01_emulator_boot/install_and_create.log"
+          if [ "$AVD_RC" -ne 0 ]; then exit "$AVD_RC"; fi
+
+          nohup emulator -avd "$AVD_NAME" \
+            -no-window -no-audio -no-boot-anim -no-snapshot -wipe-data \
+            -gpu swiftshader_indirect -memory 4096 \
+            > "$EVIDENCE_DIR/01_emulator_boot/emulator_process.log" 2>&1 &
+          EMU_PID=$!
+          echo "EMULATOR_PID=$EMU_PID" | tee "$EVIDENCE_DIR/01_emulator_boot/boot_wait.log"
+
+          timeout 300s adb wait-for-device >> "$EVIDENCE_DIR/01_emulator_boot/boot_wait.log" 2>&1
+          WAIT_RC=$?
+          echo "ADB_WAIT_FOR_DEVICE_EXIT_CODE=$WAIT_RC" | tee -a "$EVIDENCE_DIR/01_emulator_boot/boot_wait.log"
+          if [ "$WAIT_RC" -ne 0 ]; then exit "$WAIT_RC"; fi
+
+          BOOT_OK=0
+          for i in $(seq 1 180); do
+            BOOT_VAL=$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')
+            if [ "$BOOT_VAL" = "1" ]; then
+              BOOT_OK=1
+              echo "BOOT_COMPLETED=1 after ${i}x2s" | tee -a "$EVIDENCE_DIR/01_emulator_boot/boot_wait.log"
+              break
+            fi
+            sleep 2
+          done
+          if [ "$BOOT_OK" -ne 1 ]; then
+            echo "ERROR: Emulator failed to reach sys.boot_completed=1 within 360s" | tee -a "$EVIDENCE_DIR/01_emulator_boot/boot_wait.log"
+            exit 1
+          fi
+
+      - name: Mandatory pre-execution target qualification gate (API 35/36, arm64-v8a, dual 16384 page size)
+        shell: /opt/homebrew/bin/bash {0}
+        run: |
+          set -uo pipefail
+          QDIR="$EVIDENCE_DIR/02_target_qualification"
+          capture_cmd() {
+            local name="$1" cmd="$2"
+            {
+              echo "TIMESTAMP_UTC=$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+              echo "COMMAND=$cmd"
+              echo "--- OUTPUT ---"
+            } > "$QDIR/${name}.log"
+            /opt/homebrew/bin/bash -c "$cmd" >> "$QDIR/${name}.log" 2>&1
+            local rc=$?
+            echo "--- EXIT_CODE=$rc ---" >> "$QDIR/${name}.log"
+            return "$rc"
+          }
+
+          capture_cmd "01_adb_devices" "adb devices -l" || true
+          capture_cmd "02_sdk" "adb shell getprop ro.build.version.sdk" || true
+          capture_cmd "03_release" "adb shell getprop ro.build.version.release" || true
+          capture_cmd "04_fingerprint" "adb shell getprop ro.build.fingerprint" || true
+          capture_cmd "05_abi" "adb shell getprop ro.product.cpu.abi" || true
+          capture_cmd "06_getconf_pagesize" "adb shell getconf PAGE_SIZE" || true
+          capture_cmd "07_selinux" "adb shell getenforce" || true
+          capture_cmd "08_df_tmp" "adb shell df -h /data/local/tmp" || true
+
+          SDK=$(adb shell getprop ro.build.version.sdk | tr -d '\r')
+          ABI=$(adb shell getprop ro.product.cpu.abi | tr -d '\r')
+          GETCONF_PS=$(adb shell getconf PAGE_SIZE | tr -d '\r')
+
+          EXP_PROBE="13baf28fdae090876d78ed554bc69efa55fd6fcbfcd15955e142c6d18c512a8d"
+          adb shell "mkdir -p /data/local/tmp/k61_prequal"
+          adb push "$BUNDLE_DIR/build_out/k61_dlopen_probe" /data/local/tmp/k61_prequal/k61_dlopen_probe > "$QDIR/09_probe_push.log" 2>&1
+          adb shell "chmod 0755 /data/local/tmp/k61_prequal/k61_dlopen_probe"
+          OBS_PROBE=$(adb shell "sha256sum /data/local/tmp/k61_prequal/k61_dlopen_probe" | awk '{print $1}' | tr -d '\r')
+          echo "EXPECTED=$EXP_PROBE OBSERVED=$OBS_PROBE" | tee "$QDIR/10_probe_sha256_verify.log"
+          if [ "$OBS_PROBE" != "$EXP_PROBE" ]; then
+            echo "QUALIFICATION_VERDICT=FAILED (DEVICE_PROBE_SHA256_MISMATCH)" | tee "$QDIR/qualification_verdict.log"
+            exit 1
+          fi
+
+          capture_cmd "11_sysconf_pagesize_probe" "adb shell '/data/local/tmp/k61_prequal/k61_dlopen_probe --mode=pagesize_only'" || true
+          SYSCONF_PS=$(awk -F= '/^SYSCONF_SC_PAGESIZE=/{print $2}' "$QDIR/11_sysconf_pagesize_probe.log" | tr -d '\r')
+          adb shell "rm -rf /data/local/tmp/k61_prequal" || true
+
+          REASONS=""
+          [ "$SDK" != "35" ] && [ "$SDK" != "36" ] && REASONS="${REASONS}SDK_NOT_35_OR_36(got=$SDK); "
+          [ "$ABI" != "arm64-v8a" ] && REASONS="${REASONS}ABI_NOT_ARM64_V8A(got=$ABI); "
+          [ "$GETCONF_PS" != "16384" ] && REASONS="${REASONS}GETCONF_NOT_16384(got=$GETCONF_PS); "
+          [ "$SYSCONF_PS" != "16384" ] && REASONS="${REASONS}SYSCONF_NOT_16384(got=${SYSCONF_PS:-EMPTY}); "
+
+          if [ -n "$REASONS" ]; then
+            echo "QUALIFICATION_VERDICT=NOT_QUALIFIED | REASONS: $REASONS" | tee "$QDIR/qualification_verdict.log"
+            exit 10
+          fi
+          echo "QUALIFICATION_VERDICT=QUALIFIED | SDK=$SDK ABI=$ABI GETCONF=$GETCONF_PS SYSCONF=$SYSCONF_PS" | tee "$QDIR/qualification_verdict.log"
+
+      - name: Execute unmodified sealed Addendum 03 Phase K6.1 runtime harness
+        id: run_k61
+        shell: /opt/homebrew/bin/bash {0}
+        run: |
+          set -uo pipefail
+          RDIR="$EVIDENCE_DIR/03_k61_runtime_run"
+          echo "TIMESTAMP_START_UTC=$(date -u '+%Y-%m-%dT%H:%M:%SZ')" > "$RDIR/runner_meta.log"
+          K61_OUT_DIR="$RDIR" /opt/homebrew/bin/bash "$BUNDLE_DIR/device_runner/run_k61_on_16kb_android.sh" \
+            "$BUNDLE_DIR" \
+            "$BUNDLE_DIR/k60_libs" \
+            "$BUNDLE_DIR/models/sl_s13_cubeful.dcfn" \
+            "$BUNDLE_DIR/runtime_deps/libc++_shared.so" \
+            2>&1 | tee "$RDIR/runner_stdout_stderr.log"
+          RUNNER_RC=${PIPESTATUS[0]}
+          echo "TIMESTAMP_END_UTC=$(date -u '+%Y-%m-%dT%H:%M:%SZ')" >> "$RDIR/runner_meta.log"
+          echo "RUNNER_EXIT_CODE=$RUNNER_RC" | tee "$RDIR/runner_exit_code.txt"
+          echo "runner_rc=$RUNNER_RC" >> "$GITHUB_OUTPUT"
+          exit "$RUNNER_RC"
+
+      - name: Seal raw CI evidence manifest (runs even on failure)
+        if: always()
+        shell: /opt/homebrew/bin/bash {0}
+        run: |
+          set -uo pipefail
+          if [ -d "$EVIDENCE_DIR" ]; then
+            (cd "$EVIDENCE_DIR" && find . -type f ! -name 'CI_EVIDENCE_SHA256_Manifest.txt' | sort | sed 's|^\./||' | xargs sha256sum > CI_EVIDENCE_SHA256_Manifest.txt)
+            echo "Evidence manifest entries: $(wc -l < "$EVIDENCE_DIR/CI_EVIDENCE_SHA256_Manifest.txt")"
+          fi
+
+      - name: Upload all Phase K6.1 raw runtime evidence artifacts (always)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gammon-ai-v0.11.0-k61-16kb-runtime-evidence-api${{ env.API_LEVEL }}-${{ github.run_id }}
+          path: k61_ci_evidence/
+          retention-days: 30
+          if-no-files-found: warn
+
+      - name: Stop emulator cleanly (always)
+        if: always()
+        shell: /opt/homebrew/bin/bash {0}
+        run: |
+          adb emu kill >/dev/null 2>&1 || true
