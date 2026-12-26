@@ -25,9 +25,9 @@ permissions:
 
 jobs:
   k61-16kb-android-runtime:
-    name: Phase K6.1 Isolated Loader 16 KB Runtime (Apple Silicon ARM64)
-    runs-on: macos-15
-    timeout-minutes: 45
+    name: Phase K6.1 Isolated Loader 16 KB Runtime (ARM64 16KB Software TCG)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
 
     env:
       API_LEVEL: ${{ github.event.inputs.api_level || '35' }}
@@ -40,30 +40,31 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Prepare GNU bash 5+ and coreutils (unmodified Addendum 03 compatibility)
+      - name: Prepare host environment and Android SDK paths
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p "$EVIDENCE_DIR/00_host_env" "$EVIDENCE_DIR/01_emulator_boot" "$EVIDENCE_DIR/02_target_qualification" "$EVIDENCE_DIR/03_k61_runtime_run"
-          if [ ! -x /opt/homebrew/bin/bash ] || [ ! -x /opt/homebrew/opt/coreutils/libexec/gnubin/sha256sum ]; then
-            brew install bash coreutils
-          fi
-          echo "/opt/homebrew/opt/coreutils/libexec/gnubin" >> "$GITHUB_PATH"
-          echo "/opt/homebrew/bin" >> "$GITHUB_PATH"
-          echo "${ANDROID_HOME}/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
-          echo "${ANDROID_HOME}/platform-tools" >> "$GITHUB_PATH"
-          echo "${ANDROID_HOME}/emulator" >> "$GITHUB_PATH"
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=${SDK_ROOT}" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=${SDK_ROOT}" >> "$GITHUB_ENV"
+          echo "${SDK_ROOT}/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
+          echo "${SDK_ROOT}/platform-tools" >> "$GITHUB_PATH"
+          echo "${SDK_ROOT}/emulator" >> "$GITHUB_PATH"
           {
             echo "TIMESTAMP_UTC=$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
             uname -a
-            sw_vers
-            /opt/homebrew/bin/bash --version | head -n 2
-            /opt/homebrew/opt/coreutils/libexec/gnubin/sha256sum --version | head -n 1
-            /opt/homebrew/opt/coreutils/libexec/gnubin/timeout --version | head -n 1
+            nproc
+            free -h
+            df -h /
+            bash --version | head -n 2
+            sha256sum --version | head -n 1
+            timeout --version | head -n 1
+            echo "SDK_ROOT=${SDK_ROOT}"
           } | tee "$EVIDENCE_DIR/00_host_env/host_runner_info.log"
 
       - name: Verify immutable Addendum 03 bundle manifest and 6/6 host inputs
-        shell: /opt/homebrew/bin/bash {0}
+        shell: bash
         run: |
           set -euo pipefail
           {
@@ -74,7 +75,7 @@ jobs:
                    "$BUNDLE_DIR/build_out/k61_dlopen_probe" \
                    "$BUNDLE_DIR/build_out/k61_loader_harness"
           K61_OUT_DIR="$EVIDENCE_DIR/00_host_env/verify_only_out" \
-            /opt/homebrew/bin/bash "$BUNDLE_DIR/device_runner/run_k61_on_16kb_android.sh" \
+            bash "$BUNDLE_DIR/device_runner/run_k61_on_16kb_android.sh" \
             --verify-host-inputs \
             "$BUNDLE_DIR" \
             "$BUNDLE_DIR/k60_libs" \
@@ -82,8 +83,8 @@ jobs:
             "$BUNDLE_DIR/runtime_deps/libc++_shared.so" \
             | tee "$EVIDENCE_DIR/00_host_env/host_6of6_verify.log"
 
-      - name: Install Android 16 KB ARM64 system image and boot emulator
-        shell: /opt/homebrew/bin/bash {0}
+      - name: Install Android 16 KB ARM64 system image and boot emulator (QEMU TCG)
+        shell: bash
         run: |
           set -uo pipefail
           SYS_IMG="system-images;android-${API_LEVEL};${IMAGE_TAG};arm64-v8a"
@@ -100,35 +101,61 @@ jobs:
           echo "AVDMANAGER_EXIT_CODE=$AVD_RC" | tee -a "$EVIDENCE_DIR/01_emulator_boot/install_and_create.log"
           if [ "$AVD_RC" -ne 0 ]; then exit "$AVD_RC"; fi
 
+          adb start-server >> "$EVIDENCE_DIR/01_emulator_boot/boot_wait.log" 2>&1 || true
+
           nohup emulator -avd "$AVD_NAME" \
-            -no-window -no-audio -no-boot-anim -no-snapshot -wipe-data \
-            -gpu swiftshader_indirect -memory 4096 \
+            -accel off -no-metrics -no-window -no-audio -no-boot-anim \
+            -no-snapshot -wipe-data -gpu swiftshader_indirect \
+            -cores 4 -memory 3072 \
             > "$EVIDENCE_DIR/01_emulator_boot/emulator_process.log" 2>&1 &
           EMU_PID=$!
-          echo "EMULATOR_PID=$EMU_PID" | tee "$EVIDENCE_DIR/01_emulator_boot/boot_wait.log"
+          echo "EMULATOR_PID=$EMU_PID" | tee -a "$EVIDENCE_DIR/01_emulator_boot/boot_wait.log"
 
-          timeout 300s adb wait-for-device >> "$EVIDENCE_DIR/01_emulator_boot/boot_wait.log" 2>&1
-          WAIT_RC=$?
-          echo "ADB_WAIT_FOR_DEVICE_EXIT_CODE=$WAIT_RC" | tee -a "$EVIDENCE_DIR/01_emulator_boot/boot_wait.log"
-          if [ "$WAIT_RC" -ne 0 ]; then exit "$WAIT_RC"; fi
-
-          BOOT_OK=0
-          for i in $(seq 1 180); do
-            BOOT_VAL=$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')
-            if [ "$BOOT_VAL" = "1" ]; then
-              BOOT_OK=1
-              echo "BOOT_COMPLETED=1 after ${i}x2s" | tee -a "$EVIDENCE_DIR/01_emulator_boot/boot_wait.log"
+          # Wait up to 20 minutes for ADB transport, failing fast if QEMU exits
+          ADB_ONLINE=0
+          for i in $(seq 1 240); do
+            if ! kill -0 "$EMU_PID" 2>/dev/null; then
+              echo "ERROR: Emulator process $EMU_PID exited early before ADB became online" | tee -a "$EVIDENCE_DIR/01_emulator_boot/boot_wait.log"
+              tail -n 60 "$EVIDENCE_DIR/01_emulator_boot/emulator_process.log" || true
+              exit 1
+            fi
+            STATE=$(adb get-state 2>/dev/null | tr -d '\r' || true)
+            if [ "$STATE" = "device" ]; then
+              ADB_ONLINE=1
+              echo "ADB_ONLINE=1 after ${i}x5s" | tee -a "$EVIDENCE_DIR/01_emulator_boot/boot_wait.log"
               break
             fi
-            sleep 2
+            sleep 5
+          done
+          if [ "$ADB_ONLINE" -ne 1 ]; then
+            echo "ERROR: Timed out waiting 1200s for ADB device state" | tee -a "$EVIDENCE_DIR/01_emulator_boot/boot_wait.log"
+            adb devices -l | tee -a "$EVIDENCE_DIR/01_emulator_boot/boot_wait.log" || true
+            exit 124
+          fi
+
+          # Wait up to 20 minutes for sys.boot_completed=1
+          BOOT_OK=0
+          for i in $(seq 1 240); do
+            if ! kill -0 "$EMU_PID" 2>/dev/null; then
+              echo "ERROR: Emulator process $EMU_PID exited during Android boot" | tee -a "$EVIDENCE_DIR/01_emulator_boot/boot_wait.log"
+              tail -n 60 "$EVIDENCE_DIR/01_emulator_boot/emulator_process.log" || true
+              exit 1
+            fi
+            BOOT_VAL=$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' || true)
+            if [ "$BOOT_VAL" = "1" ]; then
+              BOOT_OK=1
+              echo "BOOT_COMPLETED=1 after ${i}x5s" | tee -a "$EVIDENCE_DIR/01_emulator_boot/boot_wait.log"
+              break
+            fi
+            sleep 5
           done
           if [ "$BOOT_OK" -ne 1 ]; then
-            echo "ERROR: Emulator failed to reach sys.boot_completed=1 within 360s" | tee -a "$EVIDENCE_DIR/01_emulator_boot/boot_wait.log"
+            echo "ERROR: Emulator failed to reach sys.boot_completed=1 within 1200s" | tee -a "$EVIDENCE_DIR/01_emulator_boot/boot_wait.log"
             exit 1
           fi
 
       - name: Mandatory pre-execution target qualification gate (API 35/36, arm64-v8a, dual 16384 page size)
-        shell: /opt/homebrew/bin/bash {0}
+        shell: bash
         run: |
           set -uo pipefail
           QDIR="$EVIDENCE_DIR/02_target_qualification"
@@ -139,7 +166,7 @@ jobs:
               echo "COMMAND=$cmd"
               echo "--- OUTPUT ---"
             } > "$QDIR/${name}.log"
-            /opt/homebrew/bin/bash -c "$cmd" >> "$QDIR/${name}.log" 2>&1
+            bash -c "$cmd" >> "$QDIR/${name}.log" 2>&1
             local rc=$?
             echo "--- EXIT_CODE=$rc ---" >> "$QDIR/${name}.log"
             return "$rc"
@@ -158,6 +185,7 @@ jobs:
           ABI=$(adb shell getprop ro.product.cpu.abi | tr -d '\r')
           GETCONF_PS=$(adb shell getconf PAGE_SIZE | tr -d '\r')
 
+          # Verify Probe SHA-256 on device before pagesize_only check
           EXP_PROBE="13baf28fdae090876d78ed554bc69efa55fd6fcbfcd15955e142c6d18c512a8d"
           adb shell "mkdir -p /data/local/tmp/k61_prequal"
           adb push "$BUNDLE_DIR/build_out/k61_dlopen_probe" /data/local/tmp/k61_prequal/k61_dlopen_probe > "$QDIR/09_probe_push.log" 2>&1
@@ -187,12 +215,12 @@ jobs:
 
       - name: Execute unmodified sealed Addendum 03 Phase K6.1 runtime harness
         id: run_k61
-        shell: /opt/homebrew/bin/bash {0}
+        shell: bash
         run: |
           set -uo pipefail
           RDIR="$EVIDENCE_DIR/03_k61_runtime_run"
           echo "TIMESTAMP_START_UTC=$(date -u '+%Y-%m-%dT%H:%M:%SZ')" > "$RDIR/runner_meta.log"
-          K61_OUT_DIR="$RDIR" /opt/homebrew/bin/bash "$BUNDLE_DIR/device_runner/run_k61_on_16kb_android.sh" \
+          K61_OUT_DIR="$RDIR" bash "$BUNDLE_DIR/device_runner/run_k61_on_16kb_android.sh" \
             "$BUNDLE_DIR" \
             "$BUNDLE_DIR/k60_libs" \
             "$BUNDLE_DIR/models/sl_s13_cubeful.dcfn" \
@@ -206,7 +234,7 @@ jobs:
 
       - name: Seal raw CI evidence manifest (runs even on failure)
         if: always()
-        shell: /opt/homebrew/bin/bash {0}
+        shell: bash
         run: |
           set -uo pipefail
           if [ -d "$EVIDENCE_DIR" ]; then
@@ -225,6 +253,6 @@ jobs:
 
       - name: Stop emulator cleanly (always)
         if: always()
-        shell: /opt/homebrew/bin/bash {0}
+        shell: bash
         run: |
           adb emu kill >/dev/null 2>&1 || true
