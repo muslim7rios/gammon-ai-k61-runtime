@@ -25,9 +25,9 @@ permissions:
 
 jobs:
   k61-16kb-android-runtime:
-    name: Phase K6.1 Isolated Loader 16 KB Runtime (Apple Silicon ARM64 TCG)
+    name: Phase K6.1 Isolated Loader 16 KB Runtime (Apple Silicon ARM64 TCG Diag)
     runs-on: macos-15
-    timeout-minutes: 90
+    timeout-minutes: 120
 
     env:
       API_LEVEL: ${{ github.event.inputs.api_level || '35' }}
@@ -91,7 +91,7 @@ jobs:
             "$BUNDLE_DIR/runtime_deps/libc++_shared.so" \
             | tee "$EVIDENCE_DIR/00_host_env/host_6of6_verify.log"
 
-      - name: Install Android 16 KB ARM64 system image and boot emulator (ARM64 TCG)
+      - name: Install Android 16 KB ARM64 system image and boot emulator (ARM64 TCG lightweight)
         shell: /opt/homebrew/bin/bash {0}
         run: |
           set -uo pipefail
@@ -103,89 +103,101 @@ jobs:
           echo "SDKMANAGER_EXIT_CODE=$SDK_RC" | tee -a "$EVIDENCE_DIR/01_emulator_boot/install_and_create.log"
           if [ "$SDK_RC" -ne 0 ]; then exit "$SDK_RC"; fi
 
-          # Install next-gen QEMU 11 emulator preview if available (supports TCG cleanly on macOS VM)
           sdkmanager --channel=3 --install "emulators;latest" >> "$EVIDENCE_DIR/01_emulator_boot/install_and_create.log" 2>&1 || true
           echo "NEXTGEN_EMU_EXISTS=$([ -x "${ANDROID_HOME}/emulators/latest/emulator" ] && echo yes || echo no)" | tee -a "$EVIDENCE_DIR/01_emulator_boot/install_and_create.log"
 
-          echo "no" | avdmanager create avd --force --name "$AVD_NAME" --package "$SYS_IMG" --device "pixel_6" \
+          echo "no" | avdmanager create avd --force --name "$AVD_NAME" --package "$SYS_IMG" \
             >> "$EVIDENCE_DIR/01_emulator_boot/install_and_create.log" 2>&1
           AVD_RC=$?
           echo "AVDMANAGER_EXIT_CODE=$AVD_RC" | tee -a "$EVIDENCE_DIR/01_emulator_boot/install_and_create.log"
-          ls -la "$ANDROID_AVD_HOME" | tee -a "$EVIDENCE_DIR/01_emulator_boot/install_and_create.log"
-          emulator -list-avds | tee -a "$EVIDENCE_DIR/01_emulator_boot/install_and_create.log"
           if [ "$AVD_RC" -ne 0 ]; then exit "$AVD_RC"; fi
+
+          # Trim headless AVD hardware overhead while preserving 4096 MB RAM for ps16k
+          CFG="${ANDROID_AVD_HOME}/${AVD_NAME}.avd/config.ini"
+          {
+            echo "hw.lcd.width=480"
+            echo "hw.lcd.height=800"
+            echo "hw.lcd.density=160"
+            echo "hw.ramSize=4096"
+            echo "hw.camera.back=none"
+            echo "hw.camera.front=none"
+            echo "hw.audioInput=no"
+            echo "hw.gps=no"
+            echo "hw.sensors.orientation=no"
+            echo "hw.sensors.proximity=no"
+          } >> "$CFG"
+          echo "=== AVD CONFIG ===" >> "$EVIDENCE_DIR/01_emulator_boot/install_and_create.log"
+          cat "$CFG" >> "$EVIDENCE_DIR/01_emulator_boot/install_and_create.log"
 
           adb start-server >> "$EVIDENCE_DIR/01_emulator_boot/boot_wait.log" 2>&1 || true
 
-          LAUNCH_NEXTGEN=0
-          if [ -x "${ANDROID_HOME}/emulators/latest/emulator" ]; then
-            echo "LAUNCHING_ENGINE=emulators/latest (QEMU 11 TCG)" | tee -a "$EVIDENCE_DIR/01_emulator_boot/boot_wait.log"
-            nohup env ANDROID_I_WANT_MY_TCG=yes "${ANDROID_HOME}/emulators/latest/emulator" \
-              -avd "$AVD_NAME" -accel off -gpu lavapipe \
-              -no-window -no-audio -no-boot-anim -no-snapshot -wipe-data \
-              -cores 3 -memory 4096 \
-              > "$EVIDENCE_DIR/01_emulator_boot/emulator_process.log" 2>&1 &
-            EMU_PID=$!
-            sleep 10
-            if kill -0 "$EMU_PID" 2>/dev/null; then
-              LAUNCH_NEXTGEN=1
-            else
-              echo "WARN: emulators/latest exited early; saving log and falling back to classic emulator with -feature -HVF" | tee -a "$EVIDENCE_DIR/01_emulator_boot/boot_wait.log"
-              cp "$EVIDENCE_DIR/01_emulator_boot/emulator_process.log" "$EVIDENCE_DIR/01_emulator_boot/emulator_nextgen_failed.log" || true
-            fi
+          EMU_BIN="${ANDROID_HOME}/emulators/latest/emulator"
+          GPU_MODE="lavapipe"
+          EXTRA_FLAGS="-show-kernel -no-metrics"
+          if [ ! -x "$EMU_BIN" ]; then
+            EMU_BIN="${ANDROID_HOME}/emulator/emulator"
+            GPU_MODE="swiftshader_indirect"
+            EXTRA_FLAGS="-feature -HVF -show-kernel -no-metrics"
           fi
+          echo "LAUNCHING_BIN=${EMU_BIN} GPU=${GPU_MODE}" | tee -a "$EVIDENCE_DIR/01_emulator_boot/boot_wait.log"
 
-          if [ "$LAUNCH_NEXTGEN" -ne 1 ]; then
-            echo "LAUNCHING_ENGINE=classic_emulator (-accel off -feature -HVF)" | tee -a "$EVIDENCE_DIR/01_emulator_boot/boot_wait.log"
-            nohup env ANDROID_I_WANT_MY_TCG=yes "${ANDROID_HOME}/emulator/emulator" \
-              -avd "$AVD_NAME" -accel off -feature -HVF -no-metrics \
-              -gpu swiftshader_indirect -no-window -no-audio -no-boot-anim \
-              -no-snapshot -wipe-data -cores 3 -memory 4096 \
-              > "$EVIDENCE_DIR/01_emulator_boot/emulator_process.log" 2>&1 &
-            EMU_PID=$!
-          fi
+          nohup env ANDROID_I_WANT_MY_TCG=yes "$EMU_BIN" \
+            -avd "$AVD_NAME" -accel off -gpu "$GPU_MODE" $EXTRA_FLAGS \
+            -no-window -no-audio -no-boot-anim -no-snapshot -wipe-data \
+            -cores 3 -memory 4096 \
+            > "$EVIDENCE_DIR/01_emulator_boot/emulator_process.log" 2>&1 &
+          EMU_PID=$!
           echo "EMULATOR_PID=$EMU_PID" | tee -a "$EVIDENCE_DIR/01_emulator_boot/boot_wait.log"
 
-          # Wait up to 20 minutes for ADB transport, failing fast if QEMU exits
+          # Wait up to 35 minutes (210 x 10s) for ADB transport with live kernel progress
           ADB_ONLINE=0
-          for i in $(seq 1 240); do
+          for i in $(seq 1 210); do
             if ! kill -0 "$EMU_PID" 2>/dev/null; then
-              echo "ERROR: Emulator process $EMU_PID exited early before ADB became online" | tee -a "$EVIDENCE_DIR/01_emulator_boot/boot_wait.log"
+              echo "ERROR: Emulator process $EMU_PID exited early at ${i}x10s" | tee -a "$EVIDENCE_DIR/01_emulator_boot/boot_wait.log"
               tail -n 60 "$EVIDENCE_DIR/01_emulator_boot/emulator_process.log" || true
               exit 1
             fi
             STATE=$(adb get-state 2>/dev/null | tr -d '\r' || true)
             if [ "$STATE" = "device" ]; then
               ADB_ONLINE=1
-              echo "ADB_ONLINE=1 after ${i}x5s" | tee -a "$EVIDENCE_DIR/01_emulator_boot/boot_wait.log"
+              echo "ADB_ONLINE=1 after ${i}x10s" | tee -a "$EVIDENCE_DIR/01_emulator_boot/boot_wait.log"
               break
             fi
-            sleep 5
+            if [ $((i % 6)) -eq 0 ]; then
+              adb connect 127.0.0.1:5555 >/dev/null 2>&1 || true
+              echo "--- PROGRESS $((i * 10))s | adb_state=${STATE:-none} ---" | tee -a "$EVIDENCE_DIR/01_emulator_boot/boot_wait.log"
+              tail -n 3 "$EVIDENCE_DIR/01_emulator_boot/emulator_process.log" | tee -a "$EVIDENCE_DIR/01_emulator_boot/boot_wait.log" || true
+            fi
+            sleep 10
           done
           if [ "$ADB_ONLINE" -ne 1 ]; then
-            echo "ERROR: Timed out waiting 1200s for ADB device state" | tee -a "$EVIDENCE_DIR/01_emulator_boot/boot_wait.log"
+            echo "ERROR: Timed out waiting 2100s for ADB device state" | tee -a "$EVIDENCE_DIR/01_emulator_boot/boot_wait.log"
             adb devices -l | tee -a "$EVIDENCE_DIR/01_emulator_boot/boot_wait.log" || true
             exit 124
           fi
 
-          # Wait up to 20 minutes for sys.boot_completed=1
+          # Wait up to 25 minutes (150 x 10s) for sys.boot_completed=1
           BOOT_OK=0
-          for i in $(seq 1 240); do
+          for i in $(seq 1 150); do
             if ! kill -0 "$EMU_PID" 2>/dev/null; then
-              echo "ERROR: Emulator process $EMU_PID exited during Android boot" | tee -a "$EVIDENCE_DIR/01_emulator_boot/boot_wait.log"
+              echo "ERROR: Emulator process $EMU_PID exited during Android boot at ${i}x10s" | tee -a "$EVIDENCE_DIR/01_emulator_boot/boot_wait.log"
               tail -n 60 "$EVIDENCE_DIR/01_emulator_boot/emulator_process.log" || true
               exit 1
             fi
             BOOT_VAL=$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' || true)
             if [ "$BOOT_VAL" = "1" ]; then
               BOOT_OK=1
-              echo "BOOT_COMPLETED=1 after ${i}x5s" | tee -a "$EVIDENCE_DIR/01_emulator_boot/boot_wait.log"
+              echo "BOOT_COMPLETED=1 after ${i}x10s" | tee -a "$EVIDENCE_DIR/01_emulator_boot/boot_wait.log"
               break
             fi
-            sleep 5
+            if [ $((i % 6)) -eq 0 ]; then
+              echo "--- BOOT_WAIT $((i * 10))s | sys.boot_completed=${BOOT_VAL:-empty} ---" | tee -a "$EVIDENCE_DIR/01_emulator_boot/boot_wait.log"
+            fi
+            sleep 10
           done
           if [ "$BOOT_OK" -ne 1 ]; then
-            echo "ERROR: Emulator failed to reach sys.boot_completed=1 within 1200s" | tee -a "$EVIDENCE_DIR/01_emulator_boot/boot_wait.log"
+            echo "ERROR: Emulator failed to reach sys.boot_completed=1 within 1500s" | tee -a "$EVIDENCE_DIR/01_emulator_boot/boot_wait.log"
+            adb shell "getprop ro.build.version.sdk; getprop ro.product.cpu.abi; getconf PAGE_SIZE" >> "$EVIDENCE_DIR/01_emulator_boot/boot_wait.log" 2>&1 || true
             exit 1
           fi
 
@@ -220,7 +232,6 @@ jobs:
           ABI=$(adb shell getprop ro.product.cpu.abi | tr -d '\r')
           GETCONF_PS=$(adb shell getconf PAGE_SIZE | tr -d '\r')
 
-          # Verify Probe SHA-256 on device before pagesize_only check
           EXP_PROBE="13baf28fdae090876d78ed554bc69efa55fd6fcbfcd15955e142c6d18c512a8d"
           adb shell "mkdir -p /data/local/tmp/k61_prequal"
           adb push "$BUNDLE_DIR/build_out/k61_dlopen_probe" /data/local/tmp/k61_prequal/k61_dlopen_probe > "$QDIR/09_probe_push.log" 2>&1
