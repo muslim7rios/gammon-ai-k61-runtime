@@ -45,9 +45,12 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$EVIDENCE_DIR/00_host_env" "$EVIDENCE_DIR/01_emulator_boot" "$EVIDENCE_DIR/02_target_qualification" "$EVIDENCE_DIR/03_k61_runtime_run"
+          mkdir -p "${HOME}/.android/avd"
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
           echo "ANDROID_HOME=${SDK_ROOT}" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=${SDK_ROOT}" >> "$GITHUB_ENV"
+          echo "ANDROID_USER_HOME=${HOME}/.android" >> "$GITHUB_ENV"
+          echo "ANDROID_AVD_HOME=${HOME}/.android/avd" >> "$GITHUB_ENV"
           echo "${SDK_ROOT}/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
           echo "${SDK_ROOT}/platform-tools" >> "$GITHUB_PATH"
           echo "${SDK_ROOT}/emulator" >> "$GITHUB_PATH"
@@ -61,6 +64,7 @@ jobs:
             sha256sum --version | head -n 1
             timeout --version | head -n 1
             echo "SDK_ROOT=${SDK_ROOT}"
+            echo "ANDROID_AVD_HOME=${HOME}/.android/avd"
           } | tee "$EVIDENCE_DIR/00_host_env/host_runner_info.log"
 
       - name: Verify immutable Addendum 03 bundle manifest and 6/6 host inputs
@@ -99,6 +103,8 @@ jobs:
             >> "$EVIDENCE_DIR/01_emulator_boot/install_and_create.log" 2>&1
           AVD_RC=$?
           echo "AVDMANAGER_EXIT_CODE=$AVD_RC" | tee -a "$EVIDENCE_DIR/01_emulator_boot/install_and_create.log"
+          ls -la "$ANDROID_AVD_HOME" | tee -a "$EVIDENCE_DIR/01_emulator_boot/install_and_create.log"
+          emulator -list-avds | tee -a "$EVIDENCE_DIR/01_emulator_boot/install_and_create.log"
           if [ "$AVD_RC" -ne 0 ]; then exit "$AVD_RC"; fi
 
           adb start-server >> "$EVIDENCE_DIR/01_emulator_boot/boot_wait.log" 2>&1 || true
