@@ -25,8 +25,8 @@ permissions:
 
 jobs:
   k61-16kb-android-runtime:
-    name: Phase K6.1 Isolated Loader 16 KB Runtime (ARM64 16KB Software TCG)
-    runs-on: ubuntu-latest
+    name: Phase K6.1 Isolated Loader 16 KB Runtime (Apple Silicon ARM64 TCG)
+    runs-on: macos-15
     timeout-minutes: 90
 
     env:
@@ -35,40 +35,44 @@ jobs:
       AVD_NAME: k61_16kb_arm64
       BUNDLE_DIR: k61_runtime_bundle
       EVIDENCE_DIR: k61_ci_evidence
+      ANDROID_I_WANT_MY_TCG: "yes"
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Prepare host environment and Android SDK paths
+      - name: Prepare GNU bash 5+, coreutils, and Android SDK paths
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p "$EVIDENCE_DIR/00_host_env" "$EVIDENCE_DIR/01_emulator_boot" "$EVIDENCE_DIR/02_target_qualification" "$EVIDENCE_DIR/03_k61_runtime_run"
           mkdir -p "${HOME}/.android/avd"
-          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          if [ ! -x /opt/homebrew/bin/bash ] || [ ! -x /opt/homebrew/opt/coreutils/libexec/gnubin/sha256sum ]; then
+            brew install bash coreutils
+          fi
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-${HOME}/Library/Android/sdk}}"
           echo "ANDROID_HOME=${SDK_ROOT}" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=${SDK_ROOT}" >> "$GITHUB_ENV"
           echo "ANDROID_USER_HOME=${HOME}/.android" >> "$GITHUB_ENV"
           echo "ANDROID_AVD_HOME=${HOME}/.android/avd" >> "$GITHUB_ENV"
+          echo "/opt/homebrew/opt/coreutils/libexec/gnubin" >> "$GITHUB_PATH"
+          echo "/opt/homebrew/bin" >> "$GITHUB_PATH"
           echo "${SDK_ROOT}/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
           echo "${SDK_ROOT}/platform-tools" >> "$GITHUB_PATH"
           echo "${SDK_ROOT}/emulator" >> "$GITHUB_PATH"
           {
             echo "TIMESTAMP_UTC=$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
             uname -a
-            nproc
-            free -h
-            df -h /
-            bash --version | head -n 2
-            sha256sum --version | head -n 1
-            timeout --version | head -n 1
+            sw_vers
+            /opt/homebrew/bin/bash --version | head -n 2
+            /opt/homebrew/opt/coreutils/libexec/gnubin/sha256sum --version | head -n 1
+            /opt/homebrew/opt/coreutils/libexec/gnubin/timeout --version | head -n 1
             echo "SDK_ROOT=${SDK_ROOT}"
             echo "ANDROID_AVD_HOME=${HOME}/.android/avd"
           } | tee "$EVIDENCE_DIR/00_host_env/host_runner_info.log"
 
       - name: Verify immutable Addendum 03 bundle manifest and 6/6 host inputs
-        shell: bash
+        shell: /opt/homebrew/bin/bash {0}
         run: |
           set -euo pipefail
           {
@@ -79,7 +83,7 @@ jobs:
                    "$BUNDLE_DIR/build_out/k61_dlopen_probe" \
                    "$BUNDLE_DIR/build_out/k61_loader_harness"
           K61_OUT_DIR="$EVIDENCE_DIR/00_host_env/verify_only_out" \
-            bash "$BUNDLE_DIR/device_runner/run_k61_on_16kb_android.sh" \
+            /opt/homebrew/bin/bash "$BUNDLE_DIR/device_runner/run_k61_on_16kb_android.sh" \
             --verify-host-inputs \
             "$BUNDLE_DIR" \
             "$BUNDLE_DIR/k60_libs" \
@@ -87,8 +91,8 @@ jobs:
             "$BUNDLE_DIR/runtime_deps/libc++_shared.so" \
             | tee "$EVIDENCE_DIR/00_host_env/host_6of6_verify.log"
 
-      - name: Install Android 16 KB ARM64 system image and boot emulator (QEMU TCG)
-        shell: bash
+      - name: Install Android 16 KB ARM64 system image and boot emulator (ARM64 TCG)
+        shell: /opt/homebrew/bin/bash {0}
         run: |
           set -uo pipefail
           SYS_IMG="system-images;android-${API_LEVEL};${IMAGE_TAG};arm64-v8a"
@@ -98,6 +102,10 @@ jobs:
           SDK_RC=$?
           echo "SDKMANAGER_EXIT_CODE=$SDK_RC" | tee -a "$EVIDENCE_DIR/01_emulator_boot/install_and_create.log"
           if [ "$SDK_RC" -ne 0 ]; then exit "$SDK_RC"; fi
+
+          # Install next-gen QEMU 11 emulator preview if available (supports TCG cleanly on macOS VM)
+          sdkmanager --channel=3 --install "emulators;latest" >> "$EVIDENCE_DIR/01_emulator_boot/install_and_create.log" 2>&1 || true
+          echo "NEXTGEN_EMU_EXISTS=$([ -x "${ANDROID_HOME}/emulators/latest/emulator" ] && echo yes || echo no)" | tee -a "$EVIDENCE_DIR/01_emulator_boot/install_and_create.log"
 
           echo "no" | avdmanager create avd --force --name "$AVD_NAME" --package "$SYS_IMG" --device "pixel_6" \
             >> "$EVIDENCE_DIR/01_emulator_boot/install_and_create.log" 2>&1
@@ -109,12 +117,33 @@ jobs:
 
           adb start-server >> "$EVIDENCE_DIR/01_emulator_boot/boot_wait.log" 2>&1 || true
 
-          nohup emulator -avd "$AVD_NAME" \
-            -accel off -no-metrics -no-window -no-audio -no-boot-anim \
-            -no-snapshot -wipe-data -gpu swiftshader_indirect \
-            -cores 4 -memory 3072 \
-            > "$EVIDENCE_DIR/01_emulator_boot/emulator_process.log" 2>&1 &
-          EMU_PID=$!
+          LAUNCH_NEXTGEN=0
+          if [ -x "${ANDROID_HOME}/emulators/latest/emulator" ]; then
+            echo "LAUNCHING_ENGINE=emulators/latest (QEMU 11 TCG)" | tee -a "$EVIDENCE_DIR/01_emulator_boot/boot_wait.log"
+            nohup env ANDROID_I_WANT_MY_TCG=yes "${ANDROID_HOME}/emulators/latest/emulator" \
+              -avd "$AVD_NAME" -accel off -gpu lavapipe \
+              -no-window -no-audio -no-boot-anim -no-snapshot -wipe-data \
+              -cores 3 -memory 4096 \
+              > "$EVIDENCE_DIR/01_emulator_boot/emulator_process.log" 2>&1 &
+            EMU_PID=$!
+            sleep 10
+            if kill -0 "$EMU_PID" 2>/dev/null; then
+              LAUNCH_NEXTGEN=1
+            else
+              echo "WARN: emulators/latest exited early; saving log and falling back to classic emulator with -feature -HVF" | tee -a "$EVIDENCE_DIR/01_emulator_boot/boot_wait.log"
+              cp "$EVIDENCE_DIR/01_emulator_boot/emulator_process.log" "$EVIDENCE_DIR/01_emulator_boot/emulator_nextgen_failed.log" || true
+            fi
+          fi
+
+          if [ "$LAUNCH_NEXTGEN" -ne 1 ]; then
+            echo "LAUNCHING_ENGINE=classic_emulator (-accel off -feature -HVF)" | tee -a "$EVIDENCE_DIR/01_emulator_boot/boot_wait.log"
+            nohup env ANDROID_I_WANT_MY_TCG=yes "${ANDROID_HOME}/emulator/emulator" \
+              -avd "$AVD_NAME" -accel off -feature -HVF -no-metrics \
+              -gpu swiftshader_indirect -no-window -no-audio -no-boot-anim \
+              -no-snapshot -wipe-data -cores 3 -memory 4096 \
+              > "$EVIDENCE_DIR/01_emulator_boot/emulator_process.log" 2>&1 &
+            EMU_PID=$!
+          fi
           echo "EMULATOR_PID=$EMU_PID" | tee -a "$EVIDENCE_DIR/01_emulator_boot/boot_wait.log"
 
           # Wait up to 20 minutes for ADB transport, failing fast if QEMU exits
@@ -161,7 +190,7 @@ jobs:
           fi
 
       - name: Mandatory pre-execution target qualification gate (API 35/36, arm64-v8a, dual 16384 page size)
-        shell: bash
+        shell: /opt/homebrew/bin/bash {0}
         run: |
           set -uo pipefail
           QDIR="$EVIDENCE_DIR/02_target_qualification"
@@ -172,7 +201,7 @@ jobs:
               echo "COMMAND=$cmd"
               echo "--- OUTPUT ---"
             } > "$QDIR/${name}.log"
-            bash -c "$cmd" >> "$QDIR/${name}.log" 2>&1
+            /opt/homebrew/bin/bash -c "$cmd" >> "$QDIR/${name}.log" 2>&1
             local rc=$?
             echo "--- EXIT_CODE=$rc ---" >> "$QDIR/${name}.log"
             return "$rc"
@@ -221,12 +250,12 @@ jobs:
 
       - name: Execute unmodified sealed Addendum 03 Phase K6.1 runtime harness
         id: run_k61
-        shell: bash
+        shell: /opt/homebrew/bin/bash {0}
         run: |
           set -uo pipefail
           RDIR="$EVIDENCE_DIR/03_k61_runtime_run"
           echo "TIMESTAMP_START_UTC=$(date -u '+%Y-%m-%dT%H:%M:%SZ')" > "$RDIR/runner_meta.log"
-          K61_OUT_DIR="$RDIR" bash "$BUNDLE_DIR/device_runner/run_k61_on_16kb_android.sh" \
+          K61_OUT_DIR="$RDIR" /opt/homebrew/bin/bash "$BUNDLE_DIR/device_runner/run_k61_on_16kb_android.sh" \
             "$BUNDLE_DIR" \
             "$BUNDLE_DIR/k60_libs" \
             "$BUNDLE_DIR/models/sl_s13_cubeful.dcfn" \
@@ -240,7 +269,7 @@ jobs:
 
       - name: Seal raw CI evidence manifest (runs even on failure)
         if: always()
-        shell: bash
+        shell: /opt/homebrew/bin/bash {0}
         run: |
           set -uo pipefail
           if [ -d "$EVIDENCE_DIR" ]; then
@@ -259,6 +288,6 @@ jobs:
 
       - name: Stop emulator cleanly (always)
         if: always()
-        shell: bash
+        shell: /opt/homebrew/bin/bash {0}
         run: |
           adb emu kill >/dev/null 2>&1 || true
